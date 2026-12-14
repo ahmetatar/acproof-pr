@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { approvedFeature, makeRepo, stopInput, verifyAndPass } from './fw.js';
+
+const FAKE_GH = fileURLToPath(new URL('gh.js', import.meta.url));
+const CONFIG = '.feature-workflow/config.json';
+const run = (id, conclusion, status = 'completed') => ({ id, name: 'fw check', status, conclusion, html_url: `https://ci/runs/${id}` });
+
+describe('the pr extension', () => {
+  let repo;
+  let remote;
+  let bin;
+  let ghState;
+  beforeEach(() => {
+    repo = makeRepo();
+    remote = mkdtempSync(join(tmpdir(), 'fw-pr-remote-'));
+    spawnSync('git', ['init', '-q', '--bare', remote]);
+    repo.git('remote', 'add', 'origin', remote);
+    bin = mkdtempSync(join(tmpdir(), 'fw-pr-bin-'));
+    symlinkSync(FAKE_GH, join(bin, 'gh'));
+    ghState = join(bin, 'state.json');
+  });
+  afterEach(() => {
+    repo.cleanup();
+    rmSync(remote, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  });
+
+  const env = () => ({ PATH: `${bin}:${process.env.PATH}`, FAKE_GH: ghState, FW_PR_POLL: '0' });
+  const gh = (state) => writeFileSync(ghState, JSON.stringify(state));
+  const ghCalls = () => JSON.parse(readFileSync(ghState, 'utf8')).calls ?? [];
+  const fw = (args) => repo.fw(args, { env: env() });
+  const stop = (session = 's1') => repo.fw(['hook'], { input: stopInput(repo, session) });
+  const head = () => repo.git('rev-parse', 'HEAD');
+  const pr = (...shas) => ({ number: 7, url: 'https://gh/pr/7', state: 'OPEN', commits: shas.map((oid) => ({ oid })) });
+
+  /** The pr extension on, with settings; the search feature done on its branch and pushed. */
+  function donePushed(settings = {}) {
+    const add = fw(['ext', 'add', 'pr']);
+    assert.equal(add.code, 0, add.err);
+    const config = JSON.parse(repo.read(CONFIG));
+    config.extensions.pr = { ...config.extensions.pr, ...settings };
+    repo.write(CONFIG, JSON.stringify(config, null, 2));
+    repo.commit('pr extension');
+    approvedFeature(repo);
+    repo.git('switch', '-q', '-c', 'feature/search');
+    repo.write('feature.txt', 'on\n');
+    repo.commit('build');
+    assert.equal(verifyAndPass(repo).code, 0);
+    repo.commit('report');
+    assert.equal(stop().code, 2, 'the core asks for the push first');
+    repo.git('push', '-q', '-u', 'origin', 'HEAD');
+  }
+
+  /** A new commit that keeps the feature done (a progress note), pushed. */
+  function pushNote(text) {
+    repo.write('docs/features/search/progress.md', `## ${text}\n`);
+    repo.commit(text);
+    repo.git('push', '-q');
+  }
+
+  it('fw ext add says what it needs, and adds to the setup and implement skills', () => {
+    const r = fw(['ext', 'add', 'pr']);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /The GitHub CLI \(gh\) is installed: check it is logged in/);
+    assert.match(r.out, /Make "fw check" a required check on the base branch/);
+    assert.match(fw(['notes', 'implement']).out, /^## The pr extension\n\nAfter the push, open the PR;.*fw pr wait.*pr-repair skill\. Never merge/s);
+    assert.match(fw(['notes', 'setup']).out, /gh auth status/);
+  });
+
+  it('the Stop hook asks once to wait for CI on a done, pushed HEAD, and not while fw pr wait runs', () => {
+    donePushed();
+    const r = stop();
+    assert.equal(r.code, 2);
+    assert.match(r.err, /^CI NOT SEEN: search is done here and HEAD \([0-9a-f]{12}\) is pushed, but "fw check" has not been seen to pass on it\./);
+    assert.match(r.err, /Run `fw pr wait` in the background \(Bash with run_in_background\)/);
+    assert.equal(stop().code, 0, 'once per commit and session: an agent that cannot wait is not trapped');
+    assert.equal(stop('s2').code, 2, 'a new session is asked again');
+    writeFileSync(join(repo.dir, '.git/fw-pr-wait.json'), JSON.stringify({ pid: process.pid, sha: head(), branch: 'feature/search' }));
+    assert.equal(stop('s3').code, 0, 'fw pr wait is running for HEAD: it wakes the agent');
+    writeFileSync(join(repo.dir, '.git/fw-pr-wait.json'), JSON.stringify({ pid: 999999, sha: head(), branch: 'feature/search' }));
+    assert.equal(stop('s3').code, 2, 'a wait whose process is gone does not count');
+
+    repo.write('docs/features/search/progress.md', '## not pushed\n');
+    repo.commit('not pushed');
+    assert.match(stop('s4').err, /^DONE HERE, NOT PUSHED/);
+    assert.equal(stop('s4').code, 0, 'an unpushed HEAD: no wait for CI, which cannot see it');
+  });
+
+  it('leaves an unfinished, unpushed or local feature to the core', () => {
+    fw(['ext', 'add', 'pr']);
+    repo.commit('pr');
+    approvedFeature(repo);
+    repo.git('switch', '-q', '-c', 'feature/search');
+    assert.match(stop().err, /^NOT FINISHED/);
+    repo.git('remote', 'remove', 'origin');
+    repo.write('feature.txt', 'on\n');
+    repo.commit('build');
+    assert.equal(verifyAndPass(repo).code, 0);
+    repo.commit('report');
+    assert.equal(stop().code, 0, 'no remote: nothing to wait for');
+  });
+
+  it('fw pr wait waits until the check exists and finishes on HEAD; passed ends the loop', () => {
+    donePushed();
+    gh({ pr: pr(head()), runs: { [head()]: [null, run(1, null, 'in_progress'), run(1, 'success')] } });
+    const r = fw(['pr', 'wait']);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /^Waiting for "fw check" on [0-9a-f]{12} \(pull request #7\) \.\.\.\n"fw check" passed on [0-9a-f]{12} \(https:\/\/ci\/runs\/1\)\. Done: the human reviews and merges pull request #7\.\n$/);
+    assert.equal(ghCalls().filter((c) => c.startsWith('api ')).length, 3, 'looked until it finished');
+    assert.equal(stop().code, 0);
+    assert.match(fw(['pr', 'status']).out, /^HEAD: green \(success\), pull request #7, 0 failed runs of the check on it, 3 fixes allowed\./);
+  });
+
+  it('failed: prints the log and asks for a fix; each failed run on the PR counts, then it hands off and stops asking', () => {
+    donePushed({ fixes: 1 });
+    const first = head();
+    gh({ pr: pr(first), runs: { [first]: [run(1, 'failure')] }, log: 'step 1\nAC-02 of login failed\n' });
+    const r = fw(['pr', 'wait']);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /"fw check" failed on [0-9a-f]{12}: https:\/\/ci\/runs\/1\n\nThe end of its failed steps' log \(all of it: gh run view --job 1 --log-failed\):\nstep 1\nAC-02 of login failed\n\nFix 1 of 1: follow the pr-repair skill\./);
+    const red = stop();
+    assert.equal(red.code, 2);
+    assert.match(red.err, /^CI RED: "fw check" failed on HEAD \([0-9a-f]{12}\): https:\/\/ci\/runs\/1\nFix 1 of 1: follow the pr-repair skill/);
+    assert.equal(stop().code, 0, 'once per commit and session');
+
+    pushNote('a fix');
+    gh({ pr: pr(first, head()), runs: { [first]: [run(1, 'failure')], [head()]: [run(2, 'failure')] } });
+    const again = fw(['pr', 'wait']);
+    assert.equal(again.code, 2);
+    assert.match(again.out, /It failed 2 times on pull request #7, and the agent may push 1 fixes: hand it to the human \(pr-repair skill, "Hand off"\)\./);
+    const off = stop();
+    assert.equal(off.code, 2);
+    assert.match(off.err, /^HAND OFF: "fw check" on HEAD \([0-9a-f]{12}\) is the human's now: it failed 2 times on pull request #7, and the agent may push 1 fixes\./);
+    assert.match(off.err, /"Blocked on" in docs\/features\/search\/progress\.md; push no more fixes/);
+
+    pushNote('blocked on the human');
+    assert.equal(stop('s2').code, 0, 'handed off: the loop is off on the branch');
+    const config = JSON.parse(repo.read(CONFIG));
+    config.extensions.pr.fixes = 3;
+    repo.write(CONFIG, JSON.stringify(config));
+    repo.git('commit', '-qam', 'the human allows more fixes');
+    assert.equal(verifyAndPass(repo).code, 0);
+    repo.commit('report');
+    repo.git('push', '-q');
+    assert.match(stop('s2').err, /^CI NOT SEEN/, 'more fixes allowed: the loop is on again');
+  });
+
+  it('a check that neither passed nor failed, or did not finish in time, is the human\'s', () => {
+    donePushed({ timeoutMinutes: 0.0001 });
+    gh({ pr: pr(head()), runs: { [head()]: [run(1, 'cancelled')] } });
+    const cancelled = fw(['pr', 'wait']);
+    assert.equal(cancelled.code, 2);
+    assert.match(cancelled.out, /"fw check" ended cancelled on [0-9a-f]{12} \(https:\/\/ci\/runs\/1\), neither passed nor failed: hand it to the human/);
+    assert.match(stop().err, /^HAND OFF: .* it ended cancelled\./);
+
+    gh({ pr: pr(head()), runs: { [head()]: [run(2, null, 'queued')] } });
+    const slow = fw(['pr', 'wait']);
+    assert.equal(slow.code, 2);
+    assert.match(slow.out, /"fw check" did not finish on [0-9a-f]{12} within 0\.0001 minutes: hand it to the human/);
+    assert.match(stop('s2').err, /^HAND OFF: .* it did not finish in time\./);
+  });
+
+  it('fw pr wait refuses what CI cannot see, a missing pull request, a second wait, and bad settings', () => {
+    donePushed();
+    gh({ pr: null });
+    const none = fw(['pr', 'wait']);
+    assert.equal(none.code, 1);
+    assert.match(none.err, /no pull request found for feature\/search: open it \(gh pr create\)/);
+
+    gh({ pr: { ...pr(head()), state: 'MERGED' } });
+    assert.match(fw(['pr', 'wait']).err, /pull request #7 is merged: there is nothing to wait for/);
+
+    gh({ pr: pr(head()) });
+    writeFileSync(join(repo.dir, '.git/fw-pr-wait.json'), JSON.stringify({ pid: process.pid, sha: head(), branch: 'feature/search' }));
+    assert.match(fw(['pr', 'wait']).err, /fw pr wait is already running \(pid \d+/);
+    rmSync(join(repo.dir, '.git/fw-pr-wait.json'));
+
+    repo.write('docs/features/search/progress.md', '## not pushed\n');
+    repo.commit('not pushed');
+    const local = fw(['pr', 'wait']);
+    assert.equal(local.code, 1);
+    assert.match(local.err, /is not on the remote: push it first/);
+
+    const noGh = repo.fw(['pr', 'wait'], { env: { PATH: '/usr/bin:/bin' } });
+    repo.git('push', '-q');
+    assert.match(repo.fw(['pr', 'wait'], { env: { PATH: '/usr/bin:/bin' } }).err, /the GitHub CLI \(gh\) is not installed here/);
+    assert.equal(noGh.code, 1);
+
+    const config = JSON.parse(repo.read(CONFIG));
+    config.extensions.pr.fixes = -1;
+    repo.write(CONFIG, JSON.stringify(config));
+    assert.match(fw(['pr', 'wait']).err, /"fixes" in "extensions"\."pr" in \.feature-workflow\/config\.json is how many fixes/);
+  });
+});
