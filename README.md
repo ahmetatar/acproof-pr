@@ -25,12 +25,14 @@ session:
 | `fw pr wait` running for it | nothing: the agent is woken when it ends |
 | passed | nothing: done, the human reviews and merges |
 | failed, within `fixes` | CI RED: the pr-repair skill (reproduce, fix, verify again, push, wait) |
-| failed more than `fixes` times on the PR, or neither passed nor failed, or timed out | HAND OFF: a comment on the PR, "Blocked on" in `progress.md`, no more fixes |
+| failed more than `fixes` times on the PR, neither passed nor failed, timed out, or GitHub did not answer | HAND OFF: a comment on the PR, "Blocked on" in `progress.md`, no more fixes |
 
 `fw pr wait` (exit 0 passed, 1 failed, 2 the human's) polls the check on HEAD through `gh`. It waits until the check
 exists, so it never reads the result of an earlier commit. It counts the failed runs of the check on every commit of
 the PR (from GitHub, not from a counter the agent keeps), records the result in the git folder (`fw-pr.json`), and
-prints the end of the failed log. The Stop hook reads only that record, never the network. After a hand-off, the loop
+prints the end of the failed log. When GitHub does not answer (a network error, an outage, a 5xx), `fw pr wait`
+tries `gh` again itself, 5 times with a growing pause; then it ends with exit 2, the human's, and never counts that
+as a failure to fix. The Stop hook reads only that record, never the network. After a hand-off, the loop
 is off on the branch until `fw pr wait` records another result. A human turns it back on by allowing more `fixes`, or
 by running `fw pr wait` once the cause is gone.
 

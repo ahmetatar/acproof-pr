@@ -31,6 +31,17 @@ const POLL_SECONDS = 30;
 const GREEN = new Set(['success', 'neutral', 'skipped']);
 const RED = new Set(['failure', 'timed_out']);
 
+/**
+ * How often fw pr wait asks gh again when GitHub does not answer (a network error, an outage, a 5xx, a rate limit), and
+ * the first pause between two tries in milliseconds (doubled after each; FW_PR_RETRY_MS overrides it). Then the wait
+ * ends with exit 2: an outage is the human's, never a fix the agent tries.
+ */
+const GH_TRIES = 5;
+const GH_RETRY_MS = 2000;
+
+/** gh failures a retry does not change: not logged in (gh exits 4), no pull request, not found, refused. */
+const PERMANENT = /no pull requests found|HTTP 40[134]\b|HTTP 422\b|gh auth login/i;
+
 /** The log lines of a failed check shown to the agent: its end, where the failure is. */
 const LOG_LINES = 150;
 
@@ -91,14 +102,28 @@ function ahead(project) {
   }
 }
 
-/** gh's output; throws an FwError when it is missing or fails. */
+/** GitHub did not answer gh after every try: the human's (exit 2). */
+export class Unreachable extends Error {}
+
+/**
+ * gh's output. A failure a retry may change is tried again, GH_TRIES times in all, with a growing pause; then it throws
+ * Unreachable. Throws an FwError when gh is missing (exit 2) or fails in a way a retry does not change (exit 1).
+ */
 function gh(project, args) {
-  const r = spawnSync('gh', args, { cwd: project.root, encoding: 'utf8', timeout: 120_000 });
-  if (r.error?.code === 'ENOENT') {
-    throw new fw.FwError('the GitHub CLI (gh) is not installed here: the pr extension reads the pull request and its checks with it. Install it and log in (gh auth login).', fw.EXIT.NEEDS_HUMAN);
+  let pause = Number(process.env.FW_PR_RETRY_MS ?? GH_RETRY_MS);
+  let why = '';
+  for (let tries = 1; ; tries += 1) {
+    const r = spawnSync('gh', args, { cwd: project.root, encoding: 'utf8', timeout: 120_000 });
+    if (r.error?.code === 'ENOENT') {
+      throw new fw.FwError('the GitHub CLI (gh) is not installed here: the pr extension reads the pull request and its checks with it. Install it and log in (gh auth login).', fw.EXIT.NEEDS_HUMAN);
+    }
+    if (r.status === 0 && !r.error) return r.stdout;
+    why = (r.stderr || r.stdout || String(r.error ?? '')).trim();
+    if (r.status === 4 || PERMANENT.test(why)) throw new fw.FwError(`gh ${args.join(' ')} failed: ${why}`);
+    if (tries >= GH_TRIES) throw new Unreachable(`GitHub did not answer gh ${args[0]} ${args[1]} after ${GH_TRIES} tries: ${why}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+    pause *= 2;
   }
-  if (r.status !== 0) throw new fw.FwError(`gh ${args.join(' ')} failed: ${(r.stderr || r.stdout || String(r.error ?? '')).trim()}`);
-  return r.stdout;
 }
 
 /** The latest run of the check on a commit, or null when it has none yet. */
@@ -129,7 +154,8 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /**
  * fw pr wait: waits until the check finishes on HEAD, records the result and prints what comes next.
- * @returns {Promise<number>} 0 green; 1 red, the agent fixes it; 2 the human's (too many fixes, stopped, timed out)
+ * @returns {Promise<number>} 0 green; 1 red, the agent fixes it; 2 the human's (too many fixes, stopped, timed out,
+ *   GitHub not answering after GH_TRIES tries)
  */
 export async function wait(project) {
   const s = settings(project);
@@ -145,6 +171,7 @@ export async function wait(project) {
   try {
     pr = JSON.parse(gh(project, ['pr', 'view', '--json', 'number,url,state,commits']));
   } catch (e) {
+    if (e instanceof Unreachable) throw new fw.FwError(`${e.message}. Hand it to the human: write it under "Blocked on" in progress.md, commit, and stop.`, fw.EXIT.NEEDS_HUMAN);
     if (e instanceof fw.FwError && e.code === fw.EXIT.NEEDS_HUMAN) throw e;
     throw new fw.FwError(`no pull request found for ${branch}: open it (gh pr create), then run fw pr wait again. (${e.message})`);
   }
@@ -154,6 +181,8 @@ export async function wait(project) {
   writeJson(waitFile, { pid: process.pid, sha, branch, startedAt: new Date().toISOString() });
   let run;
   let timedOut = false;
+  let unreachable = null;
+  let reds = 0;
   try {
     fw.print(`Waiting for "${s.check}" on ${short} (pull request #${pr.number}) ...`);
     const poll = 1000 * Number(process.env.FW_PR_POLL ?? POLL_SECONDS);
@@ -167,19 +196,22 @@ export async function wait(project) {
       }
       await sleep(poll);
     }
+    for (const { oid } of pr.commits ?? []) {
+      if (oid === sha) continue;
+      const earlier = latestRun(project, oid, s.check);
+      if (earlier?.status === 'completed' && verdict(earlier.conclusion) === 'red') reds += 1;
+    }
+  } catch (e) {
+    if (!(e instanceof Unreachable)) throw e;
+    unreachable = e.message;
   } finally {
     if (readJson(waitFile)?.pid === process.pid) rmSync(waitFile, { force: true });
   }
 
-  const result = timedOut ? 'timeout' : verdict(run.conclusion);
-  let reds = result === 'red' ? 1 : 0;
-  for (const { oid } of pr.commits ?? []) {
-    if (oid === sha) continue;
-    const earlier = latestRun(project, oid, s.check);
-    if (earlier?.status === 'completed' && verdict(earlier.conclusion) === 'red') reds += 1;
-  }
+  const result = unreachable ? 'unreachable' : timedOut ? 'timeout' : verdict(run.conclusion);
+  if (result === 'red') reds += 1;
   const record = {
-    sha, pr: pr.number, url: pr.url, result, conclusion: timedOut ? null : run.conclusion, run: run?.html_url ?? null, reds,
+    sha, pr: pr.number, url: pr.url, result, conclusion: result === 'unreachable' || timedOut ? null : run.conclusion, run: run?.html_url ?? null, reds,
     at: new Date().toISOString(),
   };
   const recordFile = gitFile(project, 'fw-pr.json');
@@ -199,6 +231,10 @@ export async function wait(project) {
         : `Fix ${reds} of ${s.fixes}: follow the pr-repair skill.`,
     ].join('\n'));
     return reds > s.fixes ? fw.EXIT.NEEDS_HUMAN : fw.EXIT.NOT_DONE;
+  }
+  if (unreachable) {
+    fw.print(`${unreachable}. Whether "${s.check}" passed on ${short} is unknown: hand it to the human (pr-repair skill, "Hand off").`);
+    return fw.EXIT.NEEDS_HUMAN;
   }
   fw.print(timedOut
     ? `"${s.check}" did not finish on ${short} within ${s.timeoutMinutes} minutes: hand it to the human (pr-repair skill, "Hand off").`
@@ -258,7 +294,8 @@ export function stopReason(project, { id, session, done }) {
       kind = 'handoff';
       const why = r.result === 'red'
         ? `it failed ${r.reds} times on pull request #${r.pr}, and the agent may push ${s.fixes} fixes`
-        : r.result === 'timeout' ? 'it did not finish in time' : `it ended ${r.conclusion}`;
+        : r.result === 'timeout' ? 'it did not finish in time'
+          : r.result === 'unreachable' ? 'GitHub did not answer, so whether it passed is unknown' : `it ended ${r.conclusion}`;
       message = [
         `HAND OFF: "${s.check}" on HEAD (${short}) is the human's now: ${why}.`,
         `Follow the pr-repair skill, "Hand off": a comment on pull request #${r.pr} and "Blocked on" in ${progress}; push no more fixes.`,

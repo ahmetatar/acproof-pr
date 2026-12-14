@@ -31,7 +31,7 @@ describe('the pr extension', () => {
     rmSync(bin, { recursive: true, force: true });
   });
 
-  const env = () => ({ PATH: `${bin}:${process.env.PATH}`, FAKE_GH: ghState, FW_PR_POLL: '0' });
+  const env = () => ({ PATH: `${bin}:${process.env.PATH}`, FAKE_GH: ghState, FW_PR_POLL: '0', FW_PR_RETRY_MS: '1' });
   const gh = (state) => writeFileSync(ghState, JSON.stringify(state));
   const ghCalls = () => JSON.parse(readFileSync(ghState, 'utf8')).calls ?? [];
   const fw = (args) => repo.fw(args, { env: env() });
@@ -164,6 +164,32 @@ describe('the pr extension', () => {
     assert.equal(slow.code, 2);
     assert.match(slow.out, /"fw check" did not finish on [0-9a-f]{12} within 0\.0001 minutes: hand it to the human/);
     assert.match(stop('s2').err, /^HAND OFF: .* it did not finish in time\./);
+  });
+
+  it('fw pr wait tries gh again itself when GitHub does not answer; after 5 tries it is the human\'s, never a fix', () => {
+    donePushed();
+    gh({ pr: pr(head()), runs: { [head()]: [run(1, 'success')] }, fail: 4 });
+    const r = fw(['pr', 'wait']);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(ghCalls().map((c) => c.split(' ')[0]), ['pr', 'pr', 'pr', 'pr', 'pr', 'api'], 'four failures, the fifth try answers');
+
+    pushNote('another commit');
+    gh({ pr: pr(head()), runs: { [head()]: [run(2, 'failure')] }, apiDown: true });
+    const down = fw(['pr', 'wait']);
+    assert.equal(down.code, 2);
+    assert.match(down.out, /GitHub did not answer gh api repos\/\{owner\}\/\{repo\}\/commits\/[0-9a-f]+\/check-runs\?check_name=fw%20check after 5 tries: HTTP 502: Bad Gateway[^\n]*\. Whether "fw check" passed on [0-9a-f]{12} is unknown: hand it to the human/);
+    assert.equal(ghCalls().filter((c) => c.startsWith('api ')).length, 5);
+    assert.match(stop().err, /^HAND OFF: .* GitHub did not answer, so whether it passed is unknown\./);
+    assert.match(fw(['pr', 'status']).out, /^HEAD: unreachable, pull request #7, 0 failed runs/, 'not counted as a failure');
+
+    gh({ pr: pr(head()), fail: 5 });
+    const noPr = fw(['pr', 'wait']);
+    assert.equal(noPr.code, 2);
+    assert.match(noPr.err, /GitHub did not answer gh pr view after 5 tries: HTTP 502.*Hand it to the human/);
+
+    gh({ pr: null });
+    fw(['pr', 'wait']);
+    assert.equal(ghCalls().length, 1, 'no pull request: a retry does not change it');
   });
 
   it('fw pr wait refuses what CI cannot see, a missing pull request, a second wait, and bad settings', () => {
