@@ -1,6 +1,6 @@
 {
   "name": "fw-pr",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "feature-workflow's pr extension: after the push, the agent waits for CI on its pull request, fixes what fails and pushes again, at most a set number of times, then hands it to the human.",
   "type": "module",
   "files": [

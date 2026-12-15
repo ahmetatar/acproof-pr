@@ -1,5 +1,5 @@
 {
   "name": "fw-pr",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "feature-workflow's pr extension: the pr-repair skill, which fixes what CI fails on the pull request and hands it to the human after a set number of tries. Needs the feature-workflow plugin, the GitHub CLI (gh) and, in the project, fw ext add pr."
 }

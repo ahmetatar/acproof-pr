@@ -36,6 +36,9 @@ as a failure to fix. The Stop hook reads only that record, never the network. Af
 is off on the branch until `fw pr wait` records another result. A human turns it back on by allowing more `fixes`, or
 by running `fw pr wait` once the cause is gone.
 
+In a phase run of fw (`fw start --phase`), the agent does not move on to the next feature while `fw pr wait` runs:
+once CI has passed, or the PR is handed to the human, the run goes on.
+
 A fix changes the code, so the feature is no longer done for HEAD. The core loop then has the agent verify it again
 (gates, AC tests, the evaluator) before it can push.
 

@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { approvedFeature, makeRepo, stopInput, verifyAndPass } from './fw.js';
+import { FW_ROOT, approvedFeature, makeRepo, stopInput, verifyAndPass } from './fw.js';
+
+const { sdk } = await import(join(FW_ROOT, 'src/sdk.js'));
+const extension = (await import('../extension.js')).default(sdk);
 
 const FAKE_GH = fileURLToPath(new URL('gh.js', import.meta.url));
 const CONFIG = '.feature-workflow/config.json';
@@ -85,6 +88,11 @@ describe('the pr extension', () => {
     assert.equal(stop('s3').code, 0, 'fw pr wait is running for HEAD: it wakes the agent');
     writeFileSync(join(repo.dir, '.git/fw-pr-wait.json'), JSON.stringify({ pid: 999999, sha: head(), branch: 'feature/search' }));
     assert.equal(stop('s3').code, 2, 'a wait whose process is gone does not count');
+
+    assert.equal(extension.waiting(sdk.loadProject(repo.dir)), null, 'a phase run moves on');
+    writeFileSync(join(repo.dir, '.git/fw-pr-wait.json'), JSON.stringify({ pid: process.pid, sha: head(), branch: 'feature/search' }));
+    assert.equal(extension.waiting(sdk.loadProject(repo.dir)), `fw pr wait on feature/search (${head().slice(0, 12)})`, 'a phase run waits');
+    rmSync(join(repo.dir, '.git/fw-pr-wait.json'));
 
     repo.write('docs/features/search/progress.md', '## not pushed\n');
     repo.commit('not pushed');

@@ -1,4 +1,4 @@
-import { DEFAULTS, bind, hasGh, settings, status, stopReason, wait } from './src/pr.js';
+import { DEFAULTS, bind, hasGh, running, settings, status, stopReason, wait } from './src/pr.js';
 
 /**
  * The pr extension: the run does not end at the push. Once the feature is done and pushed, the Stop hook keeps the
@@ -48,6 +48,11 @@ const extension = (sdk) => ({
   }],
 
   stop: stopReason,
+
+  waiting(project) {
+    const w = running(project);
+    return w ? `fw pr wait on ${w.branch} (${w.sha.slice(0, 12)})` : null;
+  },
 
   check(project) {
     settings(project);
