@@ -59,6 +59,6 @@ A fix changes the code, so the feature is no longer done for HEAD. The core loop
 - Like the core's hook, it is a brake, not a wall. The required check is what keeps a red PR from merging. An agent
   that rewrites the PR's history (a force push) drops the earlier failures from the count.
 
-Tests: `npm test`, against a checkout of acproof in `../acproof` or `ACPROOF_ROOT`. A release is a tag `v<version>`
-matching `package.json` and `.claude-plugin/plugin.json`: `.github/workflows/release.yml` runs the tests, publishes
-`@acproof/pr` to npm and creates the GitHub release.
+Tests: `npm test`, against a checkout of acproof in `../acproof` or `ACPROOF_ROOT`. Changes go under "Unreleased" in
+`CHANGELOG.md`. A release is `gh workflow run bump.yml`: it takes the version from that section, runs the tests, pushes
+the tag `v<version>`, publishes `@acproof/pr` to npm and creates the GitHub release.

@@ -21,7 +21,8 @@
     "src",
     "skills",
     ".claude-plugin",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "test": "node --test test/*.test.js"
