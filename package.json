@@ -1,13 +1,27 @@
 {
-  "name": "fw-pr",
-  "version": "1.1.0",
-  "description": "feature-workflow's pr extension: after the push, the agent waits for CI on its pull request, fixes what fails and pushes again, at most a set number of times, then hands it to the human.",
+  "name": "@acproof/pr",
+  "version": "2.0.0",
+  "description": "acproof's pr extension: after the push, the agent waits for CI on its pull request, fixes what fails and pushes again, at most a set number of times, then hands it to the human.",
+  "keywords": [
+    "acproof",
+    "acproof-extension",
+    "claude-code-plugin"
+  ],
+  "homepage": "https://github.com/ahmetatar/acproof-pr#readme",
+  "bugs": "https://github.com/ahmetatar/acproof-pr/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ahmetatar/acproof-pr.git"
+  },
+  "license": "MIT",
+  "author": "Ahmet Atar",
   "type": "module",
   "files": [
     "extension.js",
     "src",
     "skills",
-    ".claude-plugin"
+    ".claude-plugin",
+    "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.js"
@@ -15,6 +29,7 @@
   "engines": {
     "node": ">=20"
   },
-  "license": "UNLICENSED",
-  "private": true
+  "publishConfig": {
+    "access": "public"
+  }
 }

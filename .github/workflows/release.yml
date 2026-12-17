@@ -1,0 +1,59 @@
+name: Release
+
+# A release is a tag v<version> matching package.json and .claude-plugin/plugin.json. The tests run against acproof's
+# main branch. npm publishing uses trusted publishing (OIDC): no token is stored in the repository.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # the GitHub release
+  id-token: write # npm trusted publishing
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: ahmetatar/acproof
+          path: .acproof-core
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Check that the versions agree
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg=$(node -p "require('./package.json').version")
+          plugin=$(node -p "require('./.claude-plugin/plugin.json').version")
+          echo "tag $tag, package.json $pkg, plugin.json $plugin"
+          [ "$tag" = "$pkg" ] && [ "$tag" = "$plugin" ] || { echo "::error::the versions differ"; exit 1; }
+
+      - run: npm test
+        env:
+          ACPROOF_ROOT: ${{ github.workspace }}/.acproof-core
+
+      - name: Publish to npm
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already on npm; not publishing it again."
+          else
+            npm install -g npm@latest # trusted publishing needs npm 11.5.1 or later
+            npm publish --access public
+          fi
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
