@@ -221,9 +221,13 @@ describe('the pr extension', () => {
     assert.equal(local.code, 1);
     assert.match(local.err, /is not on the remote: push it first/);
 
-    const noGh = repo.acproof(['pr', 'wait'], { env: { PATH: '/usr/bin:/bin' } });
+    // a PATH with git and nothing else: /usr/bin holds gh on CI runners
+    const gitOnly = mkdtempSync(join(tmpdir(), 'acproof-pr-gitonly-'));
+    symlinkSync(spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim(), join(gitOnly, 'git'));
+    const noGh = repo.acproof(['pr', 'wait'], { env: { PATH: gitOnly } });
     repo.git('push', '-q');
-    assert.match(repo.acproof(['pr', 'wait'], { env: { PATH: '/usr/bin:/bin' } }).err, /the GitHub CLI \(gh\) is not installed here/);
+    assert.match(repo.acproof(['pr', 'wait'], { env: { PATH: gitOnly } }).err, /the GitHub CLI \(gh\) is not installed here/);
+    rmSync(gitOnly, { recursive: true });
     assert.equal(noGh.code, 1);
 
     const config = JSON.parse(repo.read(CONFIG));
