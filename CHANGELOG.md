@@ -6,6 +6,8 @@ the fw-pr plugin, are in the git history.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-22
+
 ### Fixed
 
 - In a phase run, a feature whose pull request's CI was not waited for, or failed, is asked for even when the agent has
