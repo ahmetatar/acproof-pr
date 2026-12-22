@@ -6,6 +6,11 @@ the fw-pr plugin, are in the git history.
 
 ## [Unreleased]
 
+### Fixed
+
+- In a phase run, a feature whose pull request's CI was not waited for, or failed, is asked for even when the agent has
+  gone on to another feature's branch (needs acproof 1.4.0; an older one behaves as before).
+
 ## [2.0.0] - 2026-12-17
 
 ### Changed

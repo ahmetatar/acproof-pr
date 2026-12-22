@@ -100,6 +100,40 @@ describe('the pr extension', () => {
     assert.equal(stop('s4').code, 0, 'an unpushed HEAD: no wait for CI, which cannot see it');
   });
 
+  it('in a phase run, asks once for the CI of a done feature the agent has gone on from', () => {
+    assert.equal(acproof(['ext', 'add', 'pr']).code, 0);
+    repo.write('docs/features/PLAN.md', '# Plan\n\n## Intent\n\nAn app.\n\n## Features\n\n### `a` A\n\nA.\n\n### `b` B\n\nB.\n');
+    repo.commit('plan and pr');
+    for (const id of ['a', 'b']) {
+      repo.git('switch', '-q', '-c', `feature/${id}`, 'main');
+      approvedFeature(repo, id);
+    }
+    const build = (id) => {
+      repo.write('feature.txt', 'on\n');
+      repo.commit('build');
+      assert.equal(verifyAndPass(repo, id).code, 0);
+      repo.commit('report');
+      repo.git('push', '-q', '-u', 'origin', 'HEAD');
+    };
+    assert.equal(acproof(['start', '--phase', '0']).code, 0);
+    build('a');
+    const a = head();
+    assert.equal(acproof(['start', 'b']).code, 0, 'without waiting for the CI of a');
+    build('b');
+    assert.match(stop().err, /^CI NOT SEEN: b is done here and HEAD/);
+    const owed = stop();
+    assert.equal(owed.code, 2);
+    assert.match(owed.err, /^CI NOT SEEN: a is done here and feature\/a \([0-9a-f]{12}\) is pushed.*\nIt is not checked out: commit what is left here, then acproof start a first\.\nRun `acproof pr wait`/);
+    assert.equal(stop().code, 0, 'each asked once: the agent is not trapped between the two');
+    assert.equal(stop().code, 0);
+
+    writeFileSync(join(repo.dir, '.git/acproof-pr.json'), JSON.stringify({ 'feature/a': { sha: a, pr: 7, result: 'red', conclusion: 'failure', run: 'https://ci/runs/1', reds: 1 } }));
+    const red = extension.phaseStop(sdk.loadProject(repo.dir), { id: 'a', branch: 'feature/a', session: 's9' });
+    assert.match(red, /^CI RED: "acproof check" failed on feature\/a \([0-9a-f]{12}\): https:\/\/ci\/runs\/1\nIt is not checked out/);
+    writeFileSync(join(repo.dir, '.git/acproof-pr.json'), JSON.stringify({ 'feature/a': { sha: a, pr: 7, result: 'green' } }));
+    assert.equal(extension.phaseStop(sdk.loadProject(repo.dir), { id: 'a', branch: 'feature/a', session: 's10' }), null);
+  });
+
   it('leaves an unfinished, unpushed or local feature to the core', () => {
     acproof(['ext', 'add', 'pr']);
     repo.commit('pr');

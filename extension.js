@@ -48,6 +48,7 @@ const extension = (sdk) => ({
   }],
 
   stop: stopReason,
+  phaseStop: (project, at) => stopReason(project, { ...at, done: true }),
 
   waiting(project) {
     const w = running(project);

@@ -10,7 +10,8 @@ import { isAbsolute, join } from 'node:path';
  * in the git folder and never the network:
  *   acproof-pr.json       per branch, the last result: { sha, pr, url, result, conclusion, run, reds, at }
  *   acproof-pr-wait.json  the acproof pr wait running now: { pid, sha, branch, startedAt }
- *   acproof-pr-stop.json  what the Stop hook last asked: { session, sha, kind }, so it asks once per commit and session
+ *   acproof-pr-stop.json  what the Stop hook last asked: { session, asked: { <branch>: { sha, kind } } }, so it asks once
+ *                         per commit and session
  */
 
 /** acproof's sdk (extension.js binds it before anything here runs). */
@@ -93,10 +94,10 @@ export function running(project) {
   return w;
 }
 
-/** How many commits HEAD is ahead of its upstream; null when it has none (never pushed). */
-function ahead(project) {
+/** How many commits a branch (default: the one checked out) is ahead of its upstream; null when never pushed. */
+function ahead(project, branch = '') {
   try {
-    return Number(acproof.git(['rev-list', '--count', '@{upstream}..HEAD'], project.root));
+    return Number(acproof.git(['rev-list', '--count', `${branch}@{upstream}..${branch || 'HEAD'}`], project.root));
   } catch {
     return null;
   }
@@ -266,14 +267,16 @@ export function status(project) {
  * The Stop hook's question to the extension, once the core lets the agent stop: what it still owes for the PR. Asks
  * each thing once per commit and session, so an agent that cannot do it is not trapped. No network.
  * @param {any} project
- * @param {{ id: string, session: string, done: boolean }} at
+ * @param {{ id: string, session: string, done: boolean, branch?: string }} at branch: the feature's, when it is not the
+ *   one checked out (a phase run: phaseStop)
  * @returns {string | null}
  */
-export function stopReason(project, { id, session, done }) {
+export function stopReason(project, { id, session, done, branch: other }) {
   if (!done || !acproof.git(['remote'], project.root)) return null;
-  if (ahead(project) !== 0) return null; // not pushed: the core's push check asks for that
-  const sha = acproof.git(['rev-parse', 'HEAD'], project.root);
-  const branch = acproof.git(['branch', '--show-current'], project.root);
+  if (ahead(project, other) !== 0) return null; // not pushed: the core's push check asks for that
+  const branch = other ?? acproof.git(['branch', '--show-current'], project.root);
+  const sha = acproof.git(['rev-parse', branch || 'HEAD'], project.root);
+  const at = other ? other : 'HEAD';
   if (running(project)?.sha === sha) return null; // it wakes the agent when it ends
   const s = settings(project);
   const r = lastResult(project, branch);
@@ -287,7 +290,7 @@ export function stopReason(project, { id, session, done }) {
     if (r.result === 'red' && r.reds <= s.fixes) {
       kind = 'fix';
       message = [
-        `CI RED: "${s.check}" failed on HEAD (${short}): ${r.run}`,
+        `CI RED: "${s.check}" failed on ${at} (${short}): ${r.run}`,
         `Fix ${r.reds} of ${s.fixes}: follow the pr-repair skill (reproduce it here, fix the cause, verify ${id} again, push, acproof pr wait).`,
       ];
     } else {
@@ -297,7 +300,7 @@ export function stopReason(project, { id, session, done }) {
         : r.result === 'timeout' ? 'it did not finish in time'
           : r.result === 'unreachable' ? 'GitHub did not answer, so whether it passed is unknown' : `it ended ${r.conclusion}`;
       message = [
-        `HAND OFF: "${s.check}" on HEAD (${short}) is the human's now: ${why}.`,
+        `HAND OFF: "${s.check}" on ${at} (${short}) is the human's now: ${why}.`,
         `Follow the pr-repair skill, "Hand off": a comment on pull request #${r.pr} and "Blocked on" in ${progress}; push no more fixes.`,
       ];
     }
@@ -306,15 +309,17 @@ export function stopReason(project, { id, session, done }) {
   } else {
     kind = 'wait';
     message = [
-      `CI NOT SEEN: ${id} is done here and HEAD (${short}) is pushed, but "${s.check}" has not been seen to pass on it.`,
+      `CI NOT SEEN: ${id} is done here and ${at} (${short}) is pushed, but "${s.check}" has not been seen to pass on it.`,
       'Run `acproof pr wait` in the background (Bash with run_in_background) and end your turn: you are woken when CI ends.',
       `If you cannot (no gh, no pull request), write why under "Blocked on" in ${progress}, commit, and stop again.`,
     ];
   }
   const askedFile = gitFile(project, 'acproof-pr-stop.json');
   const asked = readJson(askedFile);
-  if (asked?.session === session && asked.sha === sha && asked.kind === kind) return null;
-  writeJson(askedFile, { session, sha, kind });
+  const before = asked?.session === session ? asked.asked ?? {} : {};
+  if (before[branch]?.sha === sha && before[branch].kind === kind) return null;
+  writeJson(askedFile, { session, asked: { ...before, [branch]: { sha, kind } } });
+  if (other) message.splice(1, 0, `It is not checked out: commit what is left here, then acproof start ${id} first.`);
   return message.join('\n');
 }
 
