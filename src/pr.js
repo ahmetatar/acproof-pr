@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 /**
@@ -8,14 +8,15 @@ import { isAbsolute, join } from 'node:path';
  *
  * Every GitHub read goes through the GitHub CLI (gh), in acproof pr wait only; the Stop hook reads the files it leaves
  * in the git folder and never the network:
- *   acproof-pr.json       per branch, the last result: { sha, pr, url, result, conclusion, run, reds, at }
- *   acproof-pr-wait.json  the acproof pr wait running now: { pid, sha, branch, startedAt }
+ *   acproof-pr.json       per branch, the last result: { sha, pr, url, result, conclusion, run, reds, at, closed?, gaveUp? }
+ *   acproof-pr-wait.json  the acproof pr wait running now: { pid, started, sha, branch, startedAt }
  *   acproof-pr-stop.json  what the Stop hook last asked: { session, asked: { <branch>: { sha, kind } } }, so it asks once
  *                         per commit and session
+ * acproof pr watch (watch.js) keeps its own next to them.
  */
 
 /** acproof's sdk (extension.js binds it before anything here runs). */
-let acproof;
+export let acproof;
 
 /** @param {any} sdk acproof's sdk */
 export function bind(sdk) {
@@ -60,12 +61,12 @@ export function settings(project) {
 }
 
 /** A file in the git folder. */
-function gitFile(project, name) {
+export function gitFile(project, name) {
   const p = acproof.git(['rev-parse', '--git-path', name], project.root);
   return isAbsolute(p) ? p : join(project.root, p);
 }
 
-function readJson(file) {
+export function readJson(file) {
   try {
     return JSON.parse(readFileSync(file, 'utf8'));
   } catch {
@@ -73,24 +74,90 @@ function readJson(file) {
   }
 }
 
-function writeJson(file, value) {
-  writeFileSync(file, `${JSON.stringify(value)}\n`);
+/** Writes the file whole or not at all: a process killed halfway must not lose every branch's record. */
+export function writeJson(file, value) {
+  const temp = `${file}.${process.pid}`;
+  writeFileSync(temp, `${JSON.stringify(value)}\n`);
+  renameSync(temp, file);
+}
+
+/** Every branch's last result: { <branch>: record }. */
+export function records(project) {
+  return readJson(gitFile(project, 'acproof-pr.json')) ?? {};
+}
+
+/** Records a branch's result in place of its last one. */
+export function recordResult(project, branch, record) {
+  writeJson(gitFile(project, 'acproof-pr.json'), { ...records(project), [branch]: record });
+}
+
+/** The branches acproof pr watch looks after (watch.js), merged ones included until it ends. */
+export function watched(project) {
+  return readJson(gitFile(project, 'acproof-pr-watch.json'))?.branches ?? [];
+}
+
+/** The record of the last acproof pr watch, running or not. */
+export function watchFile(project) {
+  return gitFile(project, 'acproof-pr-watching.json');
+}
+
+/** Whether a result is the agent's to fix: red within the fixes allowed, or a conflict with the base. */
+export function owesFix(r, s) {
+  return !r.gaveUp && (r.result === 'conflict' || (r.result === 'red' && r.reds <= s.fixes));
+}
+
+/** Whether a result is the human's now. */
+export function handedOff(r, s) {
+  return r.result !== 'green' && !owesFix(r, s);
 }
 
 /** The branch's last result, or null. */
 export function lastResult(project, branch) {
-  return readJson(gitFile(project, 'acproof-pr.json'))?.[branch] ?? null;
+  return records(project)[branch] ?? null;
 }
 
-/** The acproof pr wait running now ({ pid, sha, branch }), or null. */
-export function running(project) {
-  const w = readJson(gitFile(project, 'acproof-pr-wait.json'));
+/** What ps says of a process, or null (no such process, or no ps here: Windows). UTC: the machine's zone may change. */
+function ps(field, pid) {
+  const r = spawnSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+
+/** When a process started (ms), or null when that cannot be told. */
+function processStart(pid) {
+  return Date.parse(`${ps('lstart', pid)} UTC`) || null;
+}
+
+/** This process, as running() finds it again: after a restart of the machine its pid may be another program's. */
+export function selfRecord() {
+  return { pid: process.pid, started: processStart(process.pid) };
+}
+
+/**
+ * The pids above this process, up to the first one. They change when one of them ends: the Claude Code session is
+ * among them, and without it nobody is woken when this process ends. Null when ps cannot tell.
+ */
+export function ancestors() {
+  const out = [];
+  for (let pid = process.pid; pid > 1;) {
+    pid = Number(ps('ppid', pid));
+    if (!pid) return out.length ? out : null;
+    out.push(pid);
+  }
+  return out;
+}
+
+/** The acproof pr wait (or, with its file, watch) running now ({ pid, sha, branch }), or null. */
+export function running(project, file = gitFile(project, 'acproof-pr-wait.json')) {
+  const w = readJson(file);
+  if (w?.endedAt) return null;
   if (!Number.isInteger(w?.pid) || w.pid <= 0) return null;
   try {
     process.kill(w.pid, 0);
   } catch (e) {
     if (e.code !== 'EPERM') return null; // EPERM: alive, another user's
   }
+  const started = w.started ? processStart(w.pid) : null;
+  if (started && Math.abs(started - w.started) > 5000) return null; // the pid is another program's now
   return w;
 }
 
@@ -110,7 +177,7 @@ export class Unreachable extends Error {}
  * gh's output. A failure a retry may change is tried again, GH_TRIES times in all, with a growing pause; then it throws
  * Unreachable. Throws an AcproofError when gh is missing (exit 2) or fails in a way a retry does not change (exit 1).
  */
-function gh(project, args) {
+export function gh(project, args) {
   let pause = Number(process.env.ACPROOF_PR_RETRY_MS ?? GH_RETRY_MS);
   let why = '';
   for (let tries = 1; ; tries += 1) {
@@ -128,7 +195,7 @@ function gh(project, args) {
 }
 
 /** The latest run of the check on a commit, or null when it has none yet. */
-function latestRun(project, sha, check) {
+export function latestRun(project, sha, check) {
   const data = JSON.parse(gh(project, ['api', `repos/{owner}/{repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(check)}`]));
   const runs = (data.check_runs ?? []).filter((r) => r.name === check);
   return runs.sort((a, b) => b.id - a.id)[0] ?? null;
@@ -142,7 +209,7 @@ export function verdict(conclusion) {
 }
 
 /** The end of the failed steps' log, or null when gh cannot give it. */
-function failedLog(project, run) {
+export function failedLog(project, run) {
   try {
     const lines = gh(project, ['run', 'view', '--job', String(run.id), '--log-failed']).trimEnd().split('\n');
     return lines.slice(-LOG_LINES).join('\n');
@@ -151,7 +218,18 @@ function failedLog(project, run) {
   }
 }
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+/** How many of the pull request's commits before `sha` the check failed on. */
+export function redsBefore(project, pr, sha, check) {
+  let reds = 0;
+  for (const { oid } of pr.commits ?? []) {
+    if (oid === sha) continue;
+    const earlier = latestRun(project, oid, check);
+    if (earlier?.status === 'completed' && verdict(earlier.conclusion) === 'red') reds += 1;
+  }
+  return reds;
+}
+
+export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /**
  * acproof pr wait: waits until the check finishes on HEAD, records the result and prints what comes next.
@@ -165,6 +243,7 @@ export async function wait(project) {
   const sha = acproof.git(['rev-parse', 'HEAD'], project.root);
   const short = sha.slice(0, 12);
   if (ahead(project) !== 0) throw new acproof.AcproofError(`${short} is not on the remote: push it first (git push -u origin HEAD); CI checks only what is pushed.`);
+  if (acproof.git(['rev-parse', '@{upstream}'], project.root) !== sha) throw new acproof.AcproofError(`${branch} has newer commits on the remote than ${short}: git pull --ff-only first; the pull request's check runs on those.`);
   const other = running(project);
   if (other) throw new acproof.AcproofError(`acproof pr wait is already running (pid ${other.pid}, for ${String(other.sha).slice(0, 12)}): end your turn; you are woken when it ends.`);
 
@@ -179,7 +258,8 @@ export async function wait(project) {
   if (pr.state !== 'OPEN') throw new acproof.AcproofError(`pull request #${pr.number} is ${String(pr.state).toLowerCase()}: there is nothing to wait for.`, acproof.EXIT.NEEDS_HUMAN);
 
   const waitFile = gitFile(project, 'acproof-pr-wait.json');
-  writeJson(waitFile, { pid: process.pid, sha, branch, startedAt: new Date().toISOString() });
+  const parents = ancestors();
+  writeJson(waitFile, { ...selfRecord(), sha, branch, startedAt: new Date().toISOString() });
   let run;
   let timedOut = false;
   let unreachable = null;
@@ -196,12 +276,12 @@ export async function wait(project) {
         break;
       }
       await sleep(poll);
+      if (parents && ancestors()?.join() !== parents.join()) {
+        acproof.print('The session that started this acproof pr wait is gone: nobody would be woken. The next session is asked for a new one.');
+        return acproof.EXIT.NEEDS_HUMAN;
+      }
     }
-    for (const { oid } of pr.commits ?? []) {
-      if (oid === sha) continue;
-      const earlier = latestRun(project, oid, s.check);
-      if (earlier?.status === 'completed' && verdict(earlier.conclusion) === 'red') reds += 1;
-    }
+    reds = redsBefore(project, pr, sha, s.check);
   } catch (e) {
     if (!(e instanceof Unreachable)) throw e;
     unreachable = e.message;
@@ -215,8 +295,7 @@ export async function wait(project) {
     sha, pr: pr.number, url: pr.url, result, conclusion: result === 'unreachable' || timedOut ? null : run.conclusion, run: run?.html_url ?? null, reds,
     at: new Date().toISOString(),
   };
-  const recordFile = gitFile(project, 'acproof-pr.json');
-  writeJson(recordFile, { ...readJson(recordFile), [branch]: record });
+  recordResult(project, branch, record);
 
   if (result === 'green') {
     acproof.print(`"${s.check}" passed on ${short} (${run.html_url}). Done: the human reviews and merges pull request #${pr.number}.`);
@@ -254,6 +333,8 @@ export function status(project) {
   const r = branch ? lastResult(project, branch) : null;
   const lines = [];
   if (w) lines.push(`acproof pr wait is running (pid ${w.pid}) for ${String(w.sha).slice(0, 12)}.`);
+  const watching = running(project, watchFile(project));
+  if (watching) lines.push(`acproof pr watch is running (pid ${watching.pid}), last look ${watching.seenAt}.`);
   if (!r) lines.push(`No result for ${branch || 'this HEAD'} yet.`);
   else {
     lines.push(`${r.sha === sha ? 'HEAD' : r.sha.slice(0, 12)}: ${r.result}${r.conclusion ? ` (${r.conclusion})` : ''}, pull request #${r.pr}, ${r.reds} failed run${r.reds === 1 ? '' : 's'} of the check on it, ${settings(project).fixes} fixes allowed.`);
@@ -275,11 +356,16 @@ export function stopReason(project, { id, session, done, branch: other }) {
   if (!done || !acproof.git(['remote'], project.root)) return null;
   if (ahead(project, other) !== 0) return null; // not pushed: the core's push check asks for that
   const branch = other ?? acproof.git(['branch', '--show-current'], project.root);
-  const sha = acproof.git(['rev-parse', branch || 'HEAD'], project.root);
+  const local = acproof.git(['rev-parse', branch || 'HEAD'], project.root);
+  // what the pull request has: acproof pr watch merges the base into it on GitHub, not here
+  const sha = acproof.git(['rev-parse', `${branch}@{upstream}`], project.root);
+  const behind = sha !== local;
   const at = other ? other : 'HEAD';
   if (running(project)?.sha === sha) return null; // it wakes the agent when it ends
   const s = settings(project);
   const r = lastResult(project, branch);
+  if (r?.closed && (behind || r.sha === sha)) return null; // merged or closed
+  if (behind && watched(project).includes(branch) && !(r?.sha === sha && owesFix(r, s))) return null; // acproof pr watch looks after it
   const progress = project.feature(id).progress;
   const short = sha.slice(0, 12);
 
@@ -287,7 +373,13 @@ export function stopReason(project, { id, session, done, branch: other }) {
   let message;
   if (r?.sha === sha) {
     if (r.result === 'green') return null;
-    if (r.result === 'red' && r.reds <= s.fixes) {
+    if (r.result === 'conflict') {
+      kind = 'fix';
+      message = [
+        `CONFLICT: pull request #${r.pr} (${other ?? branch}, ${short}) cannot be merged into ${project.config.base} any more.`,
+        `Follow the pr-repair skill: merge origin/${project.config.base} in, resolve, verify ${id} again, push, acproof pr wait.`,
+      ];
+    } else if (r.result === 'red' && r.reds <= s.fixes) {
       kind = 'fix';
       message = [
         `CI RED: "${s.check}" failed on ${at} (${short}): ${r.run}`,
@@ -304,7 +396,7 @@ export function stopReason(project, { id, session, done, branch: other }) {
         `Follow the pr-repair skill, "Hand off": a comment on pull request #${r.pr} and "Blocked on" in ${progress}; push no more fixes.`,
       ];
     }
-  } else if (r && r.result !== 'green' && !(r.result === 'red' && r.reds <= s.fixes)) {
+  } else if (r && r.result !== 'green' && r.result !== 'conflict' && !(r.result === 'red' && r.reds <= s.fixes)) {
     return null; // handed off: the loop is off on this branch until acproof pr wait records another result
   } else {
     kind = 'wait';
@@ -319,6 +411,7 @@ export function stopReason(project, { id, session, done, branch: other }) {
   const before = asked?.session === session ? asked.asked ?? {} : {};
   if (before[branch]?.sha === sha && before[branch].kind === kind) return null;
   writeJson(askedFile, { session, asked: { ...before, [branch]: { sha, kind } } });
+  if (behind) message.splice(1, 0, 'The branch has newer commits on the remote: git pull --ff-only on it first.');
   if (other) message.splice(1, 0, `It is not checked out: commit what is left here, then acproof start ${id} first.`);
   return message.join('\n');
 }

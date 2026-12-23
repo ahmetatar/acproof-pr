@@ -6,6 +6,20 @@ the fw-pr plugin, are in the git history.
 
 ## [Unreleased]
 
+### Added
+
+- `acproof pr watch`: after a phase run, keeps the phase's open pull requests up to date while the human merges them.
+  After each merge it fast-forwards the local base, has GitHub merge the base into the open ones, and wakes the agent when
+  a check fails or a pull request conflicts. The Stop hook asks for it, also in a later session when the last one was cut
+  off (needs acproof 1.6.0; an older one never asks).
+
+### Fixed
+
+- `acproof pr wait` ends when its Claude Code session is gone, so the next session can wait instead.
+- After a restart of the machine, another program with the pid of the last `acproof pr wait` no longer counts as one.
+- `acproof pr wait` refuses a branch that is behind its remote: the pull request's check runs on the newer commits.
+- A process killed while it records a result no longer loses the results of every branch.
+
 ## [2.0.1] - 2026-12-22
 
 ### Fixed

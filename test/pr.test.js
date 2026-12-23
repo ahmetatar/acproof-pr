@@ -72,7 +72,7 @@ describe('the pr extension', () => {
     assert.equal(r.code, 0, r.err);
     assert.match(r.out, /The GitHub CLI \(gh\) is installed: check it is logged in/);
     assert.match(r.out, /Make "acproof check" a required check on the base branch/);
-    assert.match(acproof(['notes', 'implement']).out, /^## The pr extension\n\nAfter the push, open the PR;.*acproof pr wait.*pr-repair skill\. Never merge/s);
+    assert.match(acproof(['notes', 'implement']).out, /^## The pr extension\n\nAfter the push, open the PR;.*acproof pr wait.*pr-repair skill\..*acproof pr watch.*Never merge/s);
     assert.match(acproof(['notes', 'setup']).out, /gh auth status/);
   });
 
