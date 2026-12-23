@@ -6,6 +6,8 @@ the fw-pr plugin, are in the git history.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-23
+
 ### Added
 
 - `acproof pr watch`: after a phase run, keeps the phase's open pull requests up to date while the human merges them.
