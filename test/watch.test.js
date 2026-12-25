@@ -79,9 +79,11 @@ describe('acproof pr watch', { concurrency: false }, () => {
   function merge(n) {
     const { branch: b } = PRS[n];
     const tree = inRemote('merge-tree', '--write-tree', 'main', b);
-    inRemote('update-ref', 'refs/heads/main', inRemote('commit-tree', tree, '-p', 'main', '-p', b, '-m', `merge #${n}`));
+    const commit = inRemote('commit-tree', tree, '-p', 'main', '-p', b, '-m', `merge #${n}`);
+    // the state first: a watch reads it before it fetches main, so it never sees main moved by a pull request still open
     const { prs } = JSON.parse(readFileSync(ghState, 'utf8'));
     gh({ prs: { ...prs, [n]: { ...PRS[n], state: 'MERGED' } } });
+    inRemote('update-ref', 'refs/heads/main', commit);
   }
 
   /** acproof pr watch in the background, as the agent runs it. */
