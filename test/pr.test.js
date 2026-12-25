@@ -138,7 +138,7 @@ describe('the pr extension', () => {
     acproof(['ext', 'add', 'pr']);
     repo.commit('pr');
     approvedFeature(repo);
-    repo.git('switch', '-q', '-c', 'feature/search');
+    assert.equal(acproof(['start', 'search', '--build']).code, 0);
     assert.match(stop().err, /^NOT FINISHED/);
     repo.git('remote', 'remove', 'origin');
     repo.write('feature.txt', 'on\n');

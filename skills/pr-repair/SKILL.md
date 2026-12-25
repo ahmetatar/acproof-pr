@@ -9,7 +9,7 @@ The feature was done here, and the required check (`acproof check`) failed on it
 
 ## Fix
 
-1. When the branch has newer commits on the remote (`acproof pr watch` has GitHub merge the base in), `git pull --ff-only` first. Then read what `acproof pr wait` or `watch` printed: the run's URL and the end of its failed log (all of it: `gh run view --job <id> --log-failed`). Name the failing gate, feature and AC.
+1. `acproof start <id> --build`: the Stop hook then keeps you on the feature until the fix is verified. When the branch has newer commits on the remote (`acproof pr watch` has GitHub merge the base in), `git pull --ff-only` first. Then read what `acproof pr wait` or `watch` printed: the run's URL and the end of its failed log (all of it: `gh run view --job <id> --log-failed`). Name the failing gate, feature and AC.
 2. Reproduce it here with what CI ran (`.github/workflows/`, usually `acproof check --base origin/<base> --rerun all --regression all`). Then decide which case it is:
    - **This branch's code broke another feature's AC test**: fix the code. Approved tests are locked; never weaken, skip or retry one.
    - **The base branch moved** and the branch no longer merges or passes with it: merge the base in (`git merge origin/<base>`), resolve, build again.
