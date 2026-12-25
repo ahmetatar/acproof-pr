@@ -6,6 +6,8 @@ the fw-pr plugin, are in the git history.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
 ### Changed
 
 - The pr-repair skill opens the feature's build with `acproof start <id> --build`, which acproof's Stop hook now needs to

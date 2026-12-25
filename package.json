@@ -1,6 +1,6 @@
 {
   "name": "@acproof/pr",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "acproof's pr extension: after the push, the agent waits for CI on its pull request, fixes what fails and pushes again, at most a set number of times, then hands it to the human.",
   "keywords": [
     "acproof",
